@@ -1,13 +1,36 @@
 import os
+import re
 import subprocess
 import sys
 import warnings
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Union
+from unittest.mock import MagicMock
 
 import pytest
 import typer
+from typer import Argument, Option
+from typer._click import types as click_types
+from typer._types import TyperChoice
+from typer._union_types import (
+    UnionParamType,
+    _build_union_type,
+    _display_choices,
+    _is_multi_member_union,
+    _member_click_type,
+    _param_with_union_type,
+    _parameter_info_from_param,
+    _union_members,
+    _unsupported_click_member_message,
+    _unsupported_union_member_message,
+    _warn_greedy_str_first,
+    callback_uses_union_types,
+    get_click_param_function_for_union_types,
+    note_callback_union_types,
+)
+from typer.main import determine_type_convertor, get_click_param, get_click_type
+from typer.models import ArgumentInfo, OptionInfo, ParamMeta, Required
 from typer.testing import CliRunner
 
 
@@ -506,8 +529,9 @@ def test_union_option_bracket_metavar() -> None:
 
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    assert "[INTEGER|TEXT]" in result.output
-    assert "{INTEGER|TEXT}" not in result.output
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "[INTEGER|TEXT]" in plain_output
+    assert "{INTEGER|TEXT}" not in plain_output
 
     state.clear()
     result_default = runner.invoke(app, [])
@@ -661,10 +685,6 @@ def test_union_rejects_list_and_tuple_members(annotation: Any, match: str) -> No
 
 
 def test_union_rejects_nested_union_type_as_member() -> None:
-    from typing import Union
-
-    from typer._union_types import _unsupported_union_member_message
-
     message = _unsupported_union_member_message(Union[str, float])  # noqa: UP007
     assert message is not None
     assert "Nested union" in message
@@ -695,3 +715,228 @@ def test_multi_literal_union_deduplication() -> None:
     result_invalid = runner.invoke(app, ["z"])
     assert result_invalid.exit_code != 0
     assert "value" not in state
+
+
+def test_callback_uses_union_types_with_none_callback() -> None:
+    assert callback_uses_union_types(None) is False
+
+
+def test_note_callback_union_types_sets_callback_flag() -> None:
+    def sample_callback() -> None:
+        pass
+
+    note_callback_union_types(sample_callback, union_types=False)
+    assert callback_uses_union_types(sample_callback) is False
+
+    note_callback_union_types(sample_callback, union_types=True)
+    assert callback_uses_union_types(sample_callback) is True
+
+
+def test_union_members_and_multi_member_union_helpers() -> None:
+    assert _union_members(int) == ()
+    assert _is_multi_member_union(int) is False
+    assert _is_multi_member_union(int | None) is False
+    assert _is_multi_member_union(int | str) is True
+
+
+def test_unsupported_union_member_message_matrix() -> None:
+    assert _unsupported_union_member_message(Literal["a"]) is None
+    assert _unsupported_union_member_message(int) is None
+    assert _unsupported_union_member_message(dict[str, int]) is None
+    assert _unsupported_union_member_message(Union[str, float]) is not None  # noqa: UP007
+
+
+def test_unsupported_click_member_message_matrix() -> None:
+    class CompositeMember(click_types.CompositeParamType):
+        @property
+        def arity(self) -> int:
+            return 2
+
+    class MultiArityMember(click_types.ParamType):
+        arity = 2
+
+    assert _unsupported_click_member_message(CompositeMember()) is not None
+    assert (
+        _unsupported_click_member_message(click_types.Tuple([click_types.INT]))
+        is not None
+    )
+    assert _unsupported_click_member_message(MultiArityMember()) is not None
+    assert _unsupported_click_member_message(click_types.INT) is None
+
+
+def test_member_click_type_raises_for_unsupported_annotation() -> None:
+    with pytest.raises(AssertionError, match="not supported as a union member"):
+        _member_click_type(
+            member_type=object,
+            get_click_type=get_click_type,
+            parameter_info=OptionInfo(),
+        )
+
+
+def test_warn_greedy_str_first_for_bytes() -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _warn_greedy_str_first([bytes, int])
+
+    user_warnings = [
+        warning for warning in caught if issubclass(warning.category, UserWarning)
+    ]
+    assert any("bytes" in str(warning.message) for warning in user_warnings)
+
+
+def test_display_choices_for_mixed_click_types() -> None:
+    choices = _display_choices(
+        (click_types.INT, TyperChoice(["alpha", "bravo"])),
+        None,
+    )
+    assert choices == ("INTEGER", "alpha", "bravo")
+
+
+def test_union_param_type_metavar_and_missing_message() -> None:
+    union_type = UnionParamType(
+        click_types=(click_types.INT, click_types.STRING),
+        convertors=(None, None),
+    )
+    required_argument = MagicMock(required=True, param_type_name="argument")
+    optional_option = MagicMock(required=False, param_type_name="option")
+    ctx = MagicMock()
+
+    assert union_type.get_metavar(required_argument, ctx) == "{INTEGER|TEXT}"
+    assert union_type.get_metavar(optional_option, ctx) == "[INTEGER|TEXT]"
+    assert union_type.get_missing_message(required_argument, ctx) == (
+        "Choose from:\n\tINTEGER,\n\tTEXT"
+    )
+
+
+def test_union_param_type_convert_applies_convertor() -> None:
+    union_type = UnionParamType(
+        click_types=(
+            TyperChoice([item.value for item in _UnionTestColor]),
+            click_types.INT,
+        ),
+        convertors=(determine_type_convertor(_UnionTestColor), None),
+    )
+
+    converted = union_type.convert("red", None, None)
+    assert converted is _UnionTestColor.red
+
+
+def test_union_param_type_convert_failure_messages() -> None:
+    non_literal_union = UnionParamType(
+        click_types=(click_types.INT, click_types.FLOAT),
+        convertors=(None, None),
+    )
+    with pytest.raises(click_types.BadParameter, match="could not be converted"):
+        non_literal_union.convert("not-a-number", None, None)
+
+    literal_union = UnionParamType(
+        click_types=(TyperChoice(["alpha"]), click_types.INT),
+        convertors=(None, None),
+    )
+    with pytest.raises(click_types.BadParameter, match="is not one of"):
+        literal_union.convert("zzz", None, None)
+
+
+def test_union_param_type_shell_complete_deduplicates_values() -> None:
+    union_type = UnionParamType(
+        click_types=(
+            TyperChoice(["shared", "only-a"]),
+            TyperChoice(["shared", "only-b"]),
+        ),
+        convertors=(None, None),
+    )
+    ctx = MagicMock()
+    param = MagicMock()
+
+    completions = union_type.shell_complete(ctx, param, "")
+    assert [item.value for item in completions] == ["shared", "only-a", "only-b"]
+
+
+def test_union_param_type_repr() -> None:
+    union_type = UnionParamType(
+        click_types=(click_types.INT, click_types.STRING),
+        convertors=(None, None),
+    )
+    assert repr(union_type) == "UnionParamType(['INT', 'STRING'])"
+
+
+def test_param_with_union_type_and_parameter_info_helpers() -> None:
+    union_type = UnionParamType(
+        click_types=(click_types.INT, click_types.STRING),
+        convertors=(None, None),
+    )
+
+    explicit_option = ParamMeta(
+        name="value",
+        default=Option(default="default"),
+        annotation=int | str,
+    )
+    explicit_argument = ParamMeta(
+        name="value",
+        default=Argument(),
+        annotation=int | str,
+    )
+    required_argument = ParamMeta(name="value", default=Required, annotation=int | str)
+    scalar_default = ParamMeta(name="value", default="default", annotation=int | str)
+
+    assert isinstance(
+        _param_with_union_type(explicit_option, union_type).default, OptionInfo
+    )
+    assert (
+        _param_with_union_type(explicit_option, union_type).default.click_type
+        is union_type
+    )
+    assert isinstance(
+        _param_with_union_type(explicit_argument, union_type).default, ArgumentInfo
+    )
+    assert isinstance(
+        _param_with_union_type(required_argument, union_type).default, ArgumentInfo
+    )
+    assert isinstance(
+        _param_with_union_type(scalar_default, union_type).default, OptionInfo
+    )
+
+    assert isinstance(_parameter_info_from_param(explicit_option), OptionInfo)
+    assert isinstance(_parameter_info_from_param(required_argument), ArgumentInfo)
+    assert isinstance(_parameter_info_from_param(scalar_default), OptionInfo)
+
+
+def test_get_click_param_function_for_union_types_branches() -> None:
+    sentinel = ("sentinel", "value")
+
+    def base_fn(param: ParamMeta) -> tuple[Any, Any]:
+        return sentinel
+
+    disabled = get_click_param_function_for_union_types(base_fn, union_types=False)
+    assert disabled is base_fn
+
+    enabled = get_click_param_function_for_union_types(
+        get_click_param, union_types=True
+    )
+    single_type_param = ParamMeta(name="value", default=None, annotation=int | None)
+    assert enabled(single_type_param) != sentinel
+
+
+def test_build_union_type_directly() -> None:
+    built = _build_union_type(
+        annotation=int | str,
+        get_click_type=get_click_type,
+        get_convertor=determine_type_convertor,
+        parameter_info=OptionInfo(),
+    )
+    assert isinstance(built, UnionParamType)
+    assert built.convert("7", None, None) == 7
+    assert built.convert("text", None, None) == "text"
+
+
+def test_union_single_optional_member_uses_default_path() -> None:
+    app = typer.Typer()
+    state = _box()
+
+    @app.command(union_types=True)
+    def main(value: int | None = None) -> None:
+        state["value"] = value
+
+    result = runner.invoke(app, [])
+    assert result.exit_code == 0
+    assert state["value"] is None
