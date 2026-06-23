@@ -697,6 +697,15 @@ class Typer:
                 """
             ),
         ] = Default(None),
+        union_types: Annotated[
+            bool,
+            Doc(
+                """
+                Enable experimental support for union type annotations on this
+                callback's parameters (e.g. ``int | str``).
+                """
+            ),
+        ] = False,
     ) -> Callable[[CommandFunctionType], CommandFunctionType]:
         """
         Using the decorator `@app.callback`, you can declare the CLI parameters for the main CLI application.
@@ -726,6 +735,10 @@ class Typer:
         """
 
         def decorator(f: CommandFunctionType) -> CommandFunctionType:
+            if union_types:
+                from . import _union_types
+
+                _union_types.set_callback_union_types(f)
             self.registered_callback = TyperInfo(
                 cls=cls,
                 invoke_without_command=invoke_without_command,
@@ -861,6 +874,15 @@ class Typer:
                 """
             ),
         ] = Default(None),
+        union_types: Annotated[
+            bool,
+            Doc(
+                """
+                Enable experimental support for union type annotations on this
+                command's parameters (e.g. ``int | str``).
+                """
+            ),
+        ] = False,
     ) -> Callable[[CommandFunctionType], CommandFunctionType]:
         """
         Using the decorator `@app.command`, you can define a subcommand of the previously defined Typer app.
@@ -888,6 +910,10 @@ class Typer:
             cls = TyperCommand
 
         def decorator(f: CommandFunctionType) -> CommandFunctionType:
+            if union_types:
+                from . import _union_types
+
+                _union_types.set_callback_union_types(f)
             self.registered_commands.append(
                 CommandInfo(
                     name=name,
@@ -1291,6 +1317,7 @@ def get_group_from_info(
         "A Typer instance is needed to generate a Click Group"
     )
     commands: dict[str, _click.Command] = {}
+    solved_info = solve_typer_info_defaults(group_info)
     for command_info in group_info.typer_instance.registered_commands:
         command = get_command_from_info(
             command_info=command_info,
@@ -1318,7 +1345,6 @@ def get_group_from_info(
                 )
             for sub_command_name, sub_command in sub_group.commands.items():
                 commands[sub_command_name] = sub_command
-    solved_info = solve_typer_info_defaults(group_info)
     (
         params,
         convertors,
@@ -1368,12 +1394,18 @@ def get_params_convertors_ctx_param_name_from_function(
     convertors = {}
     context_param_name = None
     if callback:
+        from . import _union_types
+
+        get_click_param_fn = _union_types.get_click_param_function_for_union_types(
+            get_click_param,
+            union_types=_union_types.callback_uses_union_types(callback),
+        )
         parameters = get_params_from_function(callback)
         for param_name, param in parameters.items():
             if lenient_issubclass(param.annotation, _click.Context):
                 context_param_name = param_name
                 continue
-            click_param, convertor = get_click_param(param)
+            click_param, convertor = get_click_param_fn(param)
             if convertor:
                 convertors[param_name] = convertor
             params.append(click_param)
@@ -1661,7 +1693,12 @@ def get_click_param(
                 if type_ is NoneType:
                     continue
                 types.append(type_)
-            assert len(types) == 1, "Typer Currently doesn't support Union types"
+            assert len(types) == 1, (
+                "Union types are not supported by default in Typer.\n\n"
+                "Pass ``union_types=True`` to ``@app.command()`` or ``@app.callback()`` to enable "
+                "experimental support for Union types (e.g. ``Union[A, B, C]`` or ``A | B | C``)."
+            )
+
             main_type = types[0]
             origin = get_origin(main_type)
         # Handle Tuples and Lists
